@@ -89,11 +89,13 @@ def test_resume_reaches_ready_through_processing(repo):
 
     processing = repo.update_resume_status(RESUME_1, status="processing")
     assert processing is not None
-    assert processing.status == "processing"
+    assert processing.changed is True
+    assert processing.resume.status == "processing"
 
     ready = repo.update_resume_status(RESUME_1, status="ready", content="<!doctype html>")
     assert ready is not None
-    assert (ready.status, ready.content, ready.error) == ("ready", "<!doctype html>", None)
+    assert ready.changed is True
+    assert (ready.resume.status, ready.resume.content, ready.resume.error) == ("ready", "<!doctype html>", None)
 
 
 @pytest.mark.parametrize("first", [{"status": "ready", "content": "x"}, {"status": "failed", "error": "boom"}])
@@ -106,9 +108,10 @@ def test_finished_resume_ignores_later_events(repo, first):
     )
 
     assert later is not None
-    assert later.status == first["status"]
-    assert later.content == first.get("content")
-    assert later.error == first.get("error")
+    assert later.changed is False
+    assert later.resume.status == first["status"]
+    assert later.resume.content == first.get("content")
+    assert later.resume.error == first.get("error")
 
 
 def test_unreachable_transitions_leave_resume_unchanged(repo):
@@ -116,12 +119,12 @@ def test_unreachable_transitions_leave_resume_unchanged(repo):
 
     repeated = repo.update_resume_status(RESUME_1, status="queued")
     assert repeated is not None
-    assert repeated.status == "queued"
+    assert (repeated.changed, repeated.resume.status) == (False, "queued")
 
     repo.update_resume_status(RESUME_1, status="processing")
     backwards = repo.update_resume_status(RESUME_1, status="queued")
     assert backwards is not None
-    assert backwards.status == "processing"
+    assert (backwards.changed, backwards.resume.status) == (False, "processing")
 
 
 def test_resumes_are_isolated_by_user_and_listed_newest_first(repo):
@@ -267,6 +270,10 @@ def test_load_settings_reads_environment(monkeypatch):
         "AUTH_RETRY_BACKOFF_SECONDS",
         "AUTH_BREAKER_FAILURE_THRESHOLD",
         "AUTH_BREAKER_RESET_TIMEOUT_SECONDS",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_DELIVERY_TIMEOUT_SECONDS",
+        "OUTBOX_POLL_INTERVAL_SECONDS",
+        "WORKER_ERROR_BACKOFF_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -280,6 +287,10 @@ def test_load_settings_reads_environment(monkeypatch):
     assert defaults.auth_retry_backoff_seconds == 0.1
     assert defaults.auth_breaker_failure_threshold == 5
     assert defaults.auth_breaker_reset_timeout_seconds == 15.0
+    assert defaults.kafka_bootstrap_servers == "team1-kafka.team1-ns.svc.cluster.local:9092"
+    assert defaults.kafka_delivery_timeout_seconds == 10.0
+    assert defaults.outbox_poll_interval_seconds == 1.0
+    assert defaults.worker_error_backoff_seconds == 5.0
 
     monkeypatch.setenv("STORAGE_BACKEND", "memory")
     monkeypatch.setenv("DB_PORT", "17771")
@@ -287,6 +298,8 @@ def test_load_settings_reads_environment(monkeypatch):
     monkeypatch.setenv("AUTH_BASE_URL", "http://auth:9000/")
     monkeypatch.setenv("AUTH_VERIFY_ATTEMPTS", "3")
     monkeypatch.setenv("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "30")
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    monkeypatch.setenv("OUTBOX_POLL_INTERVAL_SECONDS", "0.5")
     tuned = load_settings()
     assert tuned.storage_backend == "memory"
     assert tuned.db_port == 17771
@@ -294,6 +307,8 @@ def test_load_settings_reads_environment(monkeypatch):
     assert tuned.auth_base_url == "http://auth:9000"
     assert tuned.auth_verify_attempts == 3
     assert tuned.auth_breaker_reset_timeout_seconds == 30.0
+    assert tuned.kafka_bootstrap_servers == "kafka:9092"
+    assert tuned.outbox_poll_interval_seconds == 0.5
 
     monkeypatch.setenv("STORAGE_BACKEND", "sqlite")
     with pytest.raises(ValueError):
@@ -310,6 +325,10 @@ def test_load_settings_reads_environment(monkeypatch):
         ("AUTH_RETRY_BACKOFF_SECONDS", "-1"),
         ("AUTH_BREAKER_FAILURE_THRESHOLD", "0"),
         ("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "soon"),
+        ("KAFKA_BOOTSTRAP_SERVERS", " "),
+        ("KAFKA_DELIVERY_TIMEOUT_SECONDS", "0"),
+        ("OUTBOX_POLL_INTERVAL_SECONDS", "never"),
+        ("WORKER_ERROR_BACKOFF_SECONDS", "-5"),
     ):
         monkeypatch.setenv(name, value)
         with pytest.raises(ValueError):

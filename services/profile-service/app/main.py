@@ -14,16 +14,15 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.auth_client import AuthClient, AuthUnavailableError, InvalidTokenError, Principal
 from app.circuit_breaker import CircuitBreaker
-from app.config import Settings, build_postgres_conninfo, load_settings
+from app.config import Settings, load_settings
 from app.events import build_generate_event
 from app.metrics import MetricsRegistry
 from app.repository import (
     DatabaseUnavailableError,
-    InMemoryProfileRepository,
-    PostgresProfileRepository,
     ProfileRepository,
     StoredProfile,
     StoredResume,
+    build_repository,
 )
 from app.schemas import GenerateRequest, Profile, ProfileForm, ResumeDetail, ResumeList, ResumeSummary
 
@@ -39,12 +38,6 @@ class TokenVerifier(Protocol):
     def verify(self, token: str) -> Principal: ...
 
     def close(self) -> None: ...
-
-
-def _build_repository(settings: Settings) -> ProfileRepository:
-    if settings.storage_backend == "memory":
-        return InMemoryProfileRepository()
-    return PostgresProfileRepository(conninfo=build_postgres_conninfo(settings), schema=settings.db_schema)
 
 
 def _build_auth_client(settings: Settings, metrics: MetricsRegistry) -> AuthClient:
@@ -98,7 +91,7 @@ def create_app(
 ) -> FastAPI:
     """Build and configure the FastAPI application without side effects at import time."""
     cfg = settings or load_settings()
-    repo = repository or _build_repository(cfg)
+    repo = repository or build_repository(cfg)
     registry = metrics or MetricsRegistry()
     auth = auth_client or _build_auth_client(cfg, registry)
 

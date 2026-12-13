@@ -14,7 +14,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from app.config import validate_schema_name
+from app.config import Settings, build_postgres_conninfo, validate_schema_name
 from app.schemas import ProfileForm, ResumeStatus
 
 RESUME_COLUMNS = "resume_id, user_id, status, template, format, content, error, created_at, updated_at"
@@ -70,6 +70,14 @@ class OutboxEvent:
     published_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class ResumeUpdate:
+    """Outcome of a status update: the record as it is now and whether the call changed it."""
+
+    resume: StoredResume
+    changed: bool
+
+
 class ProfileRepository(ABC):
     """Storage interface for user profiles, resume jobs and the outbox."""
 
@@ -118,12 +126,12 @@ class ProfileRepository(ABC):
         status: ResumeStatus,
         content: str | None = None,
         error: str | None = None,
-    ) -> StoredResume | None:
+    ) -> ResumeUpdate | None:
         """Move a resume to the next lifecycle status.
 
         A status that is not reachable from the current one, including any change of
-        a finished resume, leaves the record untouched. Returns the resulting record,
-        or None when the resume is unknown.
+        a finished resume, leaves the record untouched and reports `changed` as False.
+        Returns None when the resume is unknown.
         """
 
     @abstractmethod
@@ -233,7 +241,7 @@ class InMemoryProfileRepository(ProfileRepository):
             if current is None:
                 return None
             if status == current.status or status not in ALLOWED_TRANSITIONS[current.status]:
-                return current
+                return ResumeUpdate(current, changed=False)
             updated = replace(
                 current,
                 status=status,
@@ -242,7 +250,7 @@ class InMemoryProfileRepository(ProfileRepository):
                 updated_at=datetime.now(timezone.utc),
             )
             self._resumes[resume_id] = updated
-            return updated
+            return ResumeUpdate(updated, changed=True)
 
     def process_outbox(self, publish: Callable[[OutboxEvent], None], *, limit: int = 50) -> int:
         self._check()
@@ -488,7 +496,7 @@ class PostgresProfileRepository(ProfileRepository):
         status: ResumeStatus,
         content: str | None = None,
         error: str | None = None,
-    ) -> StoredResume | None:
+    ) -> ResumeUpdate | None:
         key = _as_uuid(resume_id)
         if key is None:
             return None
@@ -507,10 +515,13 @@ class PostgresProfileRepository(ProfileRepository):
                 (status, content, error, key, sources),
             )
             row = cur.fetchone()
+            changed = row is not None
             if row is None:
                 cur.execute(sql.SQL("SELECT {} FROM {} WHERE resume_id = %s").format(sql.SQL(RESUME_COLUMNS), table), (key,))
                 row = cur.fetchone()
-        return _row_to_resume(row) if row else None
+        if row is None:
+            return None
+        return ResumeUpdate(_row_to_resume(row), changed=changed)
 
     def process_outbox(self, publish: Callable[[OutboxEvent], None], *, limit: int = 50) -> int:
         table = sql.Identifier(self._schema, "outbox")
@@ -544,6 +555,13 @@ class PostgresProfileRepository(ProfileRepository):
             if self._pool_opened:
                 self._pool.close()
                 self._pool_opened = False
+
+
+def build_repository(settings: Settings) -> ProfileRepository:
+    """Build storage from settings: in-memory for tests and local runs, PostgreSQL otherwise."""
+    if settings.storage_backend == "memory":
+        return InMemoryProfileRepository()
+    return PostgresProfileRepository(conninfo=build_postgres_conninfo(settings), schema=settings.db_schema)
 
 
 def _as_uuid(value: str) -> uuid.UUID | None:

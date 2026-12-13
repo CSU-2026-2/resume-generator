@@ -6,6 +6,12 @@ from collections import defaultdict
 
 from app.circuit_breaker import OPEN, STATES
 
+OUTBOX_PENDING = "profile_outbox_pending"
+
+GAUGE_HELP = {
+    OUTBOX_PENDING: "Outbox events that are written but not yet acknowledged by Kafka.",
+}
+
 
 def _escape_label(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
@@ -19,7 +25,7 @@ def _format_labels(labels: tuple[tuple[str, str], ...]) -> str:
 
 
 class MetricsRegistry:
-    """In-process counters and duration sums rendered in Prometheus text format."""
+    """In-process counters, gauges and duration sums rendered in Prometheus text format."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -30,6 +36,9 @@ class MetricsRegistry:
         self._breaker_states: dict[str, str] = {}
         self._breaker_opens: dict[str, int] = defaultdict(int)
         self._resume_requests = 0
+        self._outbox_events: dict[str, int] = defaultdict(int)
+        self._resume_events: dict[str, int] = defaultdict(int)
+        self._gauges: dict[str, float] = {}
 
     def observe_http(self, method: str, path: str, status_code: int, duration_seconds: float) -> None:
         with self._lock:
@@ -44,6 +53,18 @@ class MetricsRegistry:
     def inc_resume_request(self) -> None:
         with self._lock:
             self._resume_requests += 1
+
+    def inc_outbox_event(self, outcome: str, count: int = 1) -> None:
+        with self._lock:
+            self._outbox_events[outcome] += count
+
+    def inc_resume_event(self, outcome: str) -> None:
+        with self._lock:
+            self._resume_events[outcome] += 1
+
+    def set_gauge(self, name: str, value: float) -> None:
+        with self._lock:
+            self._gauges[name] = value
 
     def observe_breaker(self, name: str, state: str) -> None:
         """Record the current state of a circuit breaker and count each time it opens."""
@@ -95,5 +116,23 @@ class MetricsRegistry:
             lines.append("# HELP profile_resume_requests_total Resume generation requests accepted by profile-service.")
             lines.append("# TYPE profile_resume_requests_total counter")
             lines.append(f"profile_resume_requests_total {self._resume_requests}")
+
+            lines.append("# HELP profile_outbox_events_total Outbox events handled by the relay, by outcome.")
+            lines.append("# TYPE profile_outbox_events_total counter")
+            for outcome, count in sorted(self._outbox_events.items()):
+                labels = _format_labels((("outcome", outcome),))
+                lines.append(f"profile_outbox_events_total{labels} {count}")
+
+            lines.append("# HELP profile_resume_events_total resume.generated events read by the worker, by outcome.")
+            lines.append("# TYPE profile_resume_events_total counter")
+            for outcome, count in sorted(self._resume_events.items()):
+                labels = _format_labels((("outcome", outcome),))
+                lines.append(f"profile_resume_events_total{labels} {count}")
+
+            for name, help_text in GAUGE_HELP.items():
+                if name in self._gauges:
+                    lines.append(f"# HELP {name} {help_text}")
+                    lines.append(f"# TYPE {name} gauge")
+                    lines.append(f"{name} {self._gauges[name]:g}")
 
         return "\n".join(lines) + "\n"

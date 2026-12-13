@@ -59,6 +59,10 @@ class Settings:
     auth_retry_backoff_seconds: float = 0.1
     auth_breaker_failure_threshold: int = 5
     auth_breaker_reset_timeout_seconds: float = 15.0
+    kafka_bootstrap_servers: str = "team1-kafka.team1-ns.svc.cluster.local:9092"
+    kafka_delivery_timeout_seconds: float = 10.0
+    outbox_poll_interval_seconds: float = 1.0
+    worker_error_backoff_seconds: float = 5.0
 
 
 def load_settings() -> Settings:
@@ -67,6 +71,11 @@ def load_settings() -> Settings:
     storage_backend = os.environ.get("STORAGE_BACKEND", "postgres").strip().lower()
     if storage_backend not in ("postgres", "memory"):
         raise ValueError(f"Unsupported STORAGE_BACKEND: {storage_backend!r}")
+    kafka_bootstrap_servers = os.environ.get(
+        "KAFKA_BOOTSTRAP_SERVERS", "team1-kafka.team1-ns.svc.cluster.local:9092"
+    ).strip()
+    if not kafka_bootstrap_servers:
+        raise ValueError("KAFKA_BOOTSTRAP_SERVERS must not be empty")
 
     return Settings(
         port=int(os.environ.get("PORT", "8080")),
@@ -95,6 +104,16 @@ def load_settings() -> Settings:
         ),
         auth_breaker_reset_timeout_seconds=_positive_float(
             "AUTH_BREAKER_RESET_TIMEOUT_SECONDS", os.environ.get("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "15.0")
+        ),
+        kafka_bootstrap_servers=kafka_bootstrap_servers,
+        kafka_delivery_timeout_seconds=_positive_float(
+            "KAFKA_DELIVERY_TIMEOUT_SECONDS", os.environ.get("KAFKA_DELIVERY_TIMEOUT_SECONDS", "10.0")
+        ),
+        outbox_poll_interval_seconds=_positive_float(
+            "OUTBOX_POLL_INTERVAL_SECONDS", os.environ.get("OUTBOX_POLL_INTERVAL_SECONDS", "1.0")
+        ),
+        worker_error_backoff_seconds=_positive_float(
+            "WORKER_ERROR_BACKOFF_SECONDS", os.environ.get("WORKER_ERROR_BACKOFF_SECONDS", "5.0")
         ),
     )
 
