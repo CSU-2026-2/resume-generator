@@ -17,6 +17,20 @@ def validate_schema_name(schema: str) -> str:
     return schema
 
 
+def _positive_int(name: str, raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return value
+
+
+def _positive_float(name: str, raw: str) -> float:
+    value = float(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables."""
@@ -33,6 +47,12 @@ class Settings:
     db_sslmode: str = "prefer"
     db_connect_timeout: int = 3
     db_schema: str = "profile"
+    auth_base_url: str = "http://team1-auth-service:8080"
+    auth_verify_timeout_seconds: float = 1.0
+    auth_verify_attempts: int = 2
+    auth_retry_backoff_seconds: float = 0.1
+    auth_breaker_failure_threshold: int = 5
+    auth_breaker_reset_timeout_seconds: float = 15.0
 
 
 def load_settings() -> Settings:
@@ -55,6 +75,20 @@ def load_settings() -> Settings:
         db_sslmode=os.environ.get("DB_SSLMODE", "prefer").strip(),
         db_connect_timeout=int(os.environ.get("DB_CONNECT_TIMEOUT", "3")),
         db_schema=schema,
+        auth_base_url=os.environ.get("AUTH_BASE_URL", "http://team1-auth-service:8080").strip().rstrip("/"),
+        auth_verify_timeout_seconds=_positive_float(
+            "AUTH_VERIFY_TIMEOUT_SECONDS", os.environ.get("AUTH_VERIFY_TIMEOUT_SECONDS", "1.0")
+        ),
+        auth_verify_attempts=_positive_int("AUTH_VERIFY_ATTEMPTS", os.environ.get("AUTH_VERIFY_ATTEMPTS", "2")),
+        auth_retry_backoff_seconds=_positive_float(
+            "AUTH_RETRY_BACKOFF_SECONDS", os.environ.get("AUTH_RETRY_BACKOFF_SECONDS", "0.1")
+        ),
+        auth_breaker_failure_threshold=_positive_int(
+            "AUTH_BREAKER_FAILURE_THRESHOLD", os.environ.get("AUTH_BREAKER_FAILURE_THRESHOLD", "5")
+        ),
+        auth_breaker_reset_timeout_seconds=_positive_float(
+            "AUTH_BREAKER_RESET_TIMEOUT_SECONDS", os.environ.get("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "15.0")
+        ),
     )
 
 

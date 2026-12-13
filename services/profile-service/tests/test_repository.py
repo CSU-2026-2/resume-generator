@@ -154,17 +154,36 @@ def test_load_settings_reads_environment(monkeypatch):
         "DB_SSLMODE",
         "DB_CONNECT_TIMEOUT",
         "DB_SCHEMA",
+        "AUTH_BASE_URL",
+        "AUTH_VERIFY_TIMEOUT_SECONDS",
+        "AUTH_VERIFY_ATTEMPTS",
+        "AUTH_RETRY_BACKOFF_SECONDS",
+        "AUTH_BREAKER_FAILURE_THRESHOLD",
+        "AUTH_BREAKER_RESET_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
     defaults = load_settings()
     assert (defaults.storage_backend, defaults.db_schema) == ("postgres", "profile")
     assert (defaults.db_host, defaults.db_port, defaults.db_name, defaults.db_user) == ("localhost", 5432, "team1", "team1")
+    assert defaults.auth_base_url == "http://team1-auth-service:8080"
+    assert defaults.auth_verify_timeout_seconds == 1.0
+    assert defaults.auth_verify_attempts == 2
+    assert defaults.auth_retry_backoff_seconds == 0.1
+    assert defaults.auth_breaker_failure_threshold == 5
+    assert defaults.auth_breaker_reset_timeout_seconds == 15.0
 
     monkeypatch.setenv("STORAGE_BACKEND", "memory")
     monkeypatch.setenv("DB_PORT", "17771")
-    assert load_settings().storage_backend == "memory"
-    assert load_settings().db_port == 17771
+    monkeypatch.setenv("AUTH_BASE_URL", "http://auth:9000/")
+    monkeypatch.setenv("AUTH_VERIFY_ATTEMPTS", "3")
+    monkeypatch.setenv("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "30")
+    tuned = load_settings()
+    assert tuned.storage_backend == "memory"
+    assert tuned.db_port == 17771
+    assert tuned.auth_base_url == "http://auth:9000"
+    assert tuned.auth_verify_attempts == 3
+    assert tuned.auth_breaker_reset_timeout_seconds == 30.0
 
     monkeypatch.setenv("STORAGE_BACKEND", "sqlite")
     with pytest.raises(ValueError):
@@ -173,3 +192,16 @@ def test_load_settings_reads_environment(monkeypatch):
     monkeypatch.setenv("DB_SCHEMA", "profile;--")
     with pytest.raises(ValueError):
         load_settings()
+    monkeypatch.delenv("DB_SCHEMA", raising=False)
+
+    for name, value in (
+        ("AUTH_VERIFY_ATTEMPTS", "0"),
+        ("AUTH_VERIFY_TIMEOUT_SECONDS", "0"),
+        ("AUTH_RETRY_BACKOFF_SECONDS", "-1"),
+        ("AUTH_BREAKER_FAILURE_THRESHOLD", "0"),
+        ("AUTH_BREAKER_RESET_TIMEOUT_SECONDS", "soon"),
+    ):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError):
+            load_settings()
+        monkeypatch.delenv(name, raising=False)

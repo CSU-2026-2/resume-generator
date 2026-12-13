@@ -25,3 +25,24 @@ def test_labels_with_special_characters_are_escaped():
     text = metrics.render_prometheus()
 
     assert 'path="/api/v1/resumes/a\\"b\\\\c"' in text
+
+
+def test_auth_and_breaker_metrics():
+    metrics = MetricsRegistry()
+    metrics.observe_breaker("auth", "closed")
+    metrics.inc_auth_verification("remote")
+    metrics.inc_auth_verification("remote")
+    metrics.inc_auth_verification("invalid")
+
+    metrics.observe_breaker("auth", "open")
+    metrics.observe_breaker("auth", "half_open")
+    metrics.observe_breaker("auth", "open")
+
+    text = metrics.render_prometheus()
+
+    assert 'profile_auth_verifications_total{outcome="remote"} 2' in text
+    assert 'profile_auth_verifications_total{outcome="invalid"} 1' in text
+    assert 'profile_circuit_breaker_state{breaker="auth",state="closed"} 0' in text
+    assert 'profile_circuit_breaker_state{breaker="auth",state="open"} 1' in text
+    assert 'profile_circuit_breaker_state{breaker="auth",state="half_open"} 0' in text
+    assert 'profile_circuit_breaker_opens_total{breaker="auth"} 2' in text
