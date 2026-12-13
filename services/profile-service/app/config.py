@@ -31,6 +31,11 @@ def _positive_float(name: str, raw: str) -> float:
     return value
 
 
+def _parse_cors_origins(raw: str) -> tuple[str, ...]:
+    origins = tuple(item.strip() for item in raw.split(",") if item.strip())
+    return origins or ("*",)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables."""
@@ -38,6 +43,7 @@ class Settings:
     port: int = 8080
     app_env: str = "production"
     storage_backend: str = "postgres"
+    cors_origins: tuple[str, ...] = ("*",)
     database_url: str = ""
     db_host: str = "localhost"
     db_port: int = 5432
@@ -66,6 +72,7 @@ def load_settings() -> Settings:
         port=int(os.environ.get("PORT", "8080")),
         app_env=os.environ.get("APP_ENV", "production").strip().lower(),
         storage_backend=storage_backend,
+        cors_origins=_parse_cors_origins(os.environ.get("CORS_ORIGINS", "*")),
         database_url=os.environ.get("DATABASE_URL", "").strip(),
         db_host=os.environ.get("DB_HOST", "localhost").strip(),
         db_port=int(os.environ.get("DB_PORT", "5432")),

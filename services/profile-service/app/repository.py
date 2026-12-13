@@ -1,4 +1,4 @@
-"""Profile and resume persistence with PostgreSQL and in-memory implementations."""
+"""Profile, resume and outbox persistence with PostgreSQL and in-memory implementations."""
 from __future__ import annotations
 
 import threading
@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Iterator
+from typing import Callable, Iterator
 
 import psycopg
 from psycopg import sql
@@ -18,6 +18,7 @@ from app.config import validate_schema_name
 from app.schemas import ProfileForm, ResumeStatus
 
 RESUME_COLUMNS = "resume_id, user_id, status, template, format, content, error, created_at, updated_at"
+OUTBOX_COLUMNS = "event_id, resume_id, topic, message_key, payload, created_at, published_at"
 
 # Lifecycle from the contract: queued -> processing -> ready | failed.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -56,8 +57,21 @@ class StoredResume:
     updated_at: datetime
 
 
+@dataclass(frozen=True)
+class OutboxEvent:
+    """Event stored in the same transaction as the data change that caused it."""
+
+    event_id: str
+    resume_id: str
+    topic: str
+    key: str
+    payload: dict
+    created_at: datetime
+    published_at: datetime | None = None
+
+
 class ProfileRepository(ABC):
-    """Storage interface for user profiles and resume jobs."""
+    """Storage interface for user profiles, resume jobs and the outbox."""
 
     @abstractmethod
     def init_schema(self) -> None:
@@ -76,15 +90,17 @@ class ProfileRepository(ABC):
         """Create or replace the profile of a user."""
 
     @abstractmethod
-    def create_resume(
+    def create_resume_request(
         self,
         user_id: str,
         *,
         resume_id: str,
         template: str,
         fmt: str,
+        created_at: datetime,
+        event: OutboxEvent,
     ) -> StoredResume:
-        """Register a new resume job in status `queued`."""
+        """Register a new resume job in status `queued` together with its outgoing event."""
 
     @abstractmethod
     def get_resume(self, user_id: str, resume_id: str) -> StoredResume | None:
@@ -111,6 +127,19 @@ class ProfileRepository(ABC):
         """
 
     @abstractmethod
+    def process_outbox(self, publish: Callable[[OutboxEvent], None], *, limit: int = 50) -> int:
+        """Hand unpublished events to `publish`, oldest first, one at a time.
+
+        An event is marked published only after `publish` returns for it. When `publish`
+        raises, the call stops with that exception and the event stays unpublished.
+        Returns the number of events published.
+        """
+
+    @abstractmethod
+    def pending_events(self) -> int:
+        """Return the number of unpublished outbox events."""
+
+    @abstractmethod
     def close(self) -> None:
         """Release any held resources."""
 
@@ -122,6 +151,7 @@ class InMemoryProfileRepository(ProfileRepository):
         self._lock = threading.Lock()
         self._profiles: dict[str, StoredProfile] = {}
         self._resumes: dict[str, StoredResume] = {}
+        self._outbox: dict[str, OutboxEvent] = {}
         self.healthy = True
 
     def _check(self) -> None:
@@ -150,16 +180,17 @@ class InMemoryProfileRepository(ProfileRepository):
             self._profiles[user_id] = record
         return record
 
-    def create_resume(
+    def create_resume_request(
         self,
         user_id: str,
         *,
         resume_id: str,
         template: str,
         fmt: str,
+        created_at: datetime,
+        event: OutboxEvent,
     ) -> StoredResume:
         self._check()
-        now = datetime.now(timezone.utc)
         record = StoredResume(
             resume_id=resume_id,
             user_id=user_id,
@@ -168,11 +199,12 @@ class InMemoryProfileRepository(ProfileRepository):
             format=fmt,
             content=None,
             error=None,
-            created_at=now,
-            updated_at=now,
+            created_at=created_at,
+            updated_at=created_at,
         )
         with self._lock:
             self._resumes[resume_id] = record
+            self._outbox[event.event_id] = replace(event, resume_id=resume_id, published_at=None)
         return record
 
     def get_resume(self, user_id: str, resume_id: str) -> StoredResume | None:
@@ -211,6 +243,26 @@ class InMemoryProfileRepository(ProfileRepository):
             )
             self._resumes[resume_id] = updated
             return updated
+
+    def process_outbox(self, publish: Callable[[OutboxEvent], None], *, limit: int = 50) -> int:
+        self._check()
+        processed = 0
+        while processed < limit:
+            with self._lock:
+                pending = [event for event in self._outbox.values() if event.published_at is None]
+                if not pending:
+                    break
+                event = min(pending, key=lambda item: (item.created_at, item.event_id))
+            publish(event)
+            with self._lock:
+                self._outbox[event.event_id] = replace(event, published_at=datetime.now(timezone.utc))
+            processed += 1
+        return processed
+
+    def pending_events(self) -> int:
+        self._check()
+        with self._lock:
+            return sum(1 for event in self._outbox.values() if event.published_at is None)
 
     def close(self) -> None:
         return None
@@ -297,6 +349,26 @@ class PostgresProfileRepository(ProfileRepository):
                             sql.Identifier(self._schema, "resumes")
                         )
                     )
+                    cur.execute(
+                        sql.SQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS {}.outbox (
+                                event_id UUID PRIMARY KEY,
+                                resume_id UUID NOT NULL,
+                                topic VARCHAR(128) NOT NULL,
+                                message_key VARCHAR(64) NOT NULL,
+                                payload JSONB NOT NULL,
+                                created_at TIMESTAMPTZ NOT NULL,
+                                published_at TIMESTAMPTZ
+                            )
+                            """
+                        ).format(schema)
+                    )
+                    cur.execute(
+                        sql.SQL(
+                            "CREATE INDEX IF NOT EXISTS outbox_unpublished ON {} (created_at, event_id) WHERE published_at IS NULL"
+                        ).format(sql.Identifier(self._schema, "outbox"))
+                    )
                 conn.commit()
             self._schema_initialized = True
         except Exception as exc:
@@ -347,27 +419,38 @@ class PostgresProfileRepository(ProfileRepository):
             row = cur.fetchone()
         return _row_to_profile(user_id, row)
 
-    def create_resume(
+    def create_resume_request(
         self,
         user_id: str,
         *,
         resume_id: str,
         template: str,
         fmt: str,
+        created_at: datetime,
+        event: OutboxEvent,
     ) -> StoredResume:
         owner, key = uuid.UUID(user_id), uuid.UUID(resume_id)
-        with self._session("creating resume") as cur:
+        with self._session("creating resume request") as cur:
             cur.execute(
                 sql.SQL(
                     """
-                    INSERT INTO {} (resume_id, user_id, status, template, format)
-                    VALUES (%s, %s, 'queued', %s, %s)
+                    INSERT INTO {} (resume_id, user_id, status, template, format, created_at, updated_at)
+                    VALUES (%s, %s, 'queued', %s, %s, %s, %s)
                     RETURNING {}
                     """
                 ).format(sql.Identifier(self._schema, "resumes"), sql.SQL(RESUME_COLUMNS)),
-                (key, owner, template, fmt),
+                (key, owner, template, fmt, created_at, created_at),
             )
             row = cur.fetchone()
+            cur.execute(
+                sql.SQL(
+                    """
+                    INSERT INTO {} (event_id, resume_id, topic, message_key, payload, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """
+                ).format(sql.Identifier(self._schema, "outbox")),
+                (uuid.UUID(event.event_id), key, event.topic, event.key, Jsonb(event.payload), event.created_at),
+            )
         return _row_to_resume(row)
 
     def get_resume(self, user_id: str, resume_id: str) -> StoredResume | None:
@@ -429,6 +512,33 @@ class PostgresProfileRepository(ProfileRepository):
                 row = cur.fetchone()
         return _row_to_resume(row) if row else None
 
+    def process_outbox(self, publish: Callable[[OutboxEvent], None], *, limit: int = 50) -> int:
+        table = sql.Identifier(self._schema, "outbox")
+        processed = 0
+        for _ in range(limit):
+            # One transaction per event: the row lock stops other relay replicas from sending it too,
+            # and a failure after publishing leaves exactly that event to be sent again.
+            with self._session("processing outbox event") as cur:
+                cur.execute(
+                    sql.SQL(
+                        "SELECT {} FROM {} WHERE published_at IS NULL ORDER BY created_at, event_id LIMIT 1 FOR UPDATE SKIP LOCKED"
+                    ).format(sql.SQL(OUTBOX_COLUMNS), table)
+                )
+                row = cur.fetchone()
+                if row is None:
+                    break
+                event = _row_to_outbox_event(row)
+                publish(event)
+                cur.execute(sql.SQL("UPDATE {} SET published_at = NOW() WHERE event_id = %s").format(table), (uuid.UUID(event.event_id),))
+            processed += 1
+        return processed
+
+    def pending_events(self) -> int:
+        with self._session("counting outbox events") as cur:
+            cur.execute(sql.SQL("SELECT COUNT(*) FROM {} WHERE published_at IS NULL").format(sql.Identifier(self._schema, "outbox")))
+            row = cur.fetchone()
+        return row[0]
+
     def close(self) -> None:
         with self._pool_lock:
             if self._pool_opened:
@@ -462,4 +572,16 @@ def _row_to_resume(row: tuple) -> StoredResume:
         error=row[6],
         created_at=row[7],
         updated_at=row[8],
+    )
+
+
+def _row_to_outbox_event(row: tuple) -> OutboxEvent:
+    return OutboxEvent(
+        event_id=str(row[0]),
+        resume_id=str(row[1]),
+        topic=row[2],
+        key=row[3],
+        payload=row[4],
+        created_at=row[5],
+        published_at=row[6],
     )

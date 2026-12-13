@@ -29,6 +29,7 @@ class MetricsRegistry:
         self._auth_verifications: dict[str, int] = defaultdict(int)
         self._breaker_states: dict[str, str] = {}
         self._breaker_opens: dict[str, int] = defaultdict(int)
+        self._resume_requests = 0
 
     def observe_http(self, method: str, path: str, status_code: int, duration_seconds: float) -> None:
         with self._lock:
@@ -39,6 +40,10 @@ class MetricsRegistry:
     def inc_auth_verification(self, outcome: str) -> None:
         with self._lock:
             self._auth_verifications[outcome] += 1
+
+    def inc_resume_request(self) -> None:
+        with self._lock:
+            self._resume_requests += 1
 
     def observe_breaker(self, name: str, state: str) -> None:
         """Record the current state of a circuit breaker and count each time it opens."""
@@ -86,5 +91,9 @@ class MetricsRegistry:
             for name, count in sorted(self._breaker_opens.items()):
                 labels = _format_labels((("breaker", name),))
                 lines.append(f"profile_circuit_breaker_opens_total{labels} {count}")
+
+            lines.append("# HELP profile_resume_requests_total Resume generation requests accepted by profile-service.")
+            lines.append("# TYPE profile_resume_requests_total counter")
+            lines.append(f"profile_resume_requests_total {self._resume_requests}")
 
         return "\n".join(lines) + "\n"
