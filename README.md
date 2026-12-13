@@ -139,6 +139,16 @@ kubectl port-forward svc/team1-web-ui 18081:80 -n team1-ns
    - Написано 158 автотестов на `pytest` (`services/profile-service/tests`): схема данных, хранилище (в памяти и на настоящем PostgreSQL), Circuit Breaker, клиент `auth-service`, API, воркер. 18 из них — интеграционные с PostgreSQL и Kafka.
    - Добавлен отдельный пайплайн [.github/workflows/profile-service.yml](.github/workflows/profile-service.yml): тесты → сборка → GHCR → PR с тегом в `resume-generator-helm`. В тестах поднимаются `postgres:16` и `apache/kafka:4.3.2`.
 
+6. **Kafka в namespace** (в `resume-generator-helm`)
+   - Свой чарт `kafka/` с одним брокером KRaft и приложением Argo CD `team1-kafka`. Топики `resume.generate` и `resume.generated` по 3 партиции создаёт Job-хук после готовности брокера; автосоздание топиков выключено.
+
+7. **Релиз API через canary** (Argo Rollouts)
+   - API развёрнут как `Rollout` на два пода: `setWeight: 50`, анализ, `setWeight: 100`. Анализ — Job из образа сервиса: минуту опрашивает `/ready` и `/api/v1/profile`, ожидая `200` и `401`. При расхождении раскатка прерывается, canary удаляется, stable продолжает работать.
+
+8. **Деплой** (в `resume-generator-helm`)
+   - `values-profile.yaml` для API, `values-profile-worker.yaml` поверх него для воркера (тот же образ и настройки), три приложения Argo CD: `team1-kafka`, `team1-profile`, `team1-profile-worker`.
+   - Пароль БД лежит в OpenBao (`secret/profile-service`) и попадает в кластер через `ExternalSecret`; в Git его нет. Контейнеры работают не от root, с read-only ФС и без capabilities.
+
 ### Почему сделали именно так
 
 - **Outbox вместо отправки в Kafka прямо из запроса.** Запись в PostgreSQL и отправка в Kafka — две разные системы, общей транзакции у них нет. Без outbox сервис, упавший между записью и отправкой, теряет событие. С outbox событие появляется только вместе с заявкой и отправляется снова, пока брокер не подтвердит доставку.
@@ -146,6 +156,8 @@ kubectl port-forward svc/team1-web-ui 18081:80 -n team1-ns
 - **Retry только на временные сбои.** Повтор помогает, когда `auth-service` ответил медленно, соединение оборвалось или вернулся 5xx. Запрос с неверным токеном (401) останется неверным, поэтому не повторяется и не влияет на Circuit Breaker. Лимит 1 секунда и 2 попытки сглаживают единичный сбой, но не дают запросу зависнуть.
 - **Открытый Circuit Breaker отвечает `503`.** Это fallback из контракта (деградация `503`): пока `auth-service` недоступен, `profile-service` не проверяет токен сам и не пускает запрос без проверки. Через 15 секунд пробный запрос показывает, восстановился ли `auth-service`.
 - **Отдельный воркер.** Отправка в Kafka и чтение результатов не связаны с запросами пользователя: API не ждёт брокер, а воркер перезапускается и масштабируется отдельно. Образ тот же, отличается только команда запуска.
+- **Один брокер Kafka в собственном чарте.** Кластерного Kafka у команды нет, квота 2 CPU не вмещает кластер. Один брокер (`500m / 768Mi` limits) держит оба топика.
+- **Canary без деления трафика и без Prometheus.** Gateway API plugin требует права менять `HTTPRoute`, `ServiceMonitor` команде запрещён. Доля canary равна доле подов за общим Service, анализ делает Job с дымовыми запросами. `ConfigMap` у stable и canary общий, поэтому изменение конфигурации canary не изолирует.
 - **Отдельная схема `profile`:** по той же причине, что `auth`: база `team1` общая на команду, и таблицы анкет не пересекаются с таблицами пользователей.
 
 ### Как запустить и проверить
@@ -179,6 +191,24 @@ docker run --rm --read-only -p 18082:8080 -e STORAGE_BACKEND=memory resume-gener
 # Воркер в соседнем терминале: /ready отвечает 503, пока Kafka недоступна
 docker run --rm --read-only -p 18083:8080 -e STORAGE_BACKEND=memory resume-generator-profile:local python -m app.worker
 ```
+
+#### 3. Посмотреть работу в кластере Kubernetes (`team1-ns`)
+
+Сайт: https://team1.kubepractice.ru.
+
+```bash
+export KUBECONFIG="/путь/к/team1.kubeconfig"
+
+# Rollout API, воркер, брокер и результаты анализов canary
+kubectl get rollout,deployment,statefulset -n team1-ns
+kubectl get analysisruns -n team1-ns
+
+# Метрики API и Circuit Breaker (http://127.0.0.1:18080/metrics)
+kubectl port-forward svc/team1-profile-service 18080:8080 -n team1-ns
+curl -s localhost:18080/metrics | grep -E '^profile_(circuit_breaker|auth_verifications)'
+```
+
+Canary запускает новый тег образа из CI или поле `rollout.revision` в `values-profile.yaml`. Подробнее: [docs/profile-kafka-canary.md](https://github.com/CSU-2026-2/resume-generator-helm/blob/main/docs/profile-kafka-canary.md) в репозитории `resume-generator-helm`.
 
 ---
 
