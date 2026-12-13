@@ -1,0 +1,118 @@
+name: web-ui-ci
+
+on:
+  pull_request:
+    paths:
+      - "services/web-ui/**"
+      - ".github/workflows/web-ui.yml"
+  push:
+    branches: [main]
+    paths:
+      - "services/web-ui/**"
+      - ".github/workflows/web-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run web-ui tests
+        run: python -m unittest discover -s services/web-ui/tests -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_repository: ${{ steps.meta.outputs.image_repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Derive image metadata
+        id: meta
+        shell: bash
+        run: |
+          echo "image_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_repository=ghcr.io/${GITHUB_REPOSITORY,,}-web-ui" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and optionally publish
+        uses: docker/build-push-action@v6
+        with:
+          context: services/web-ui
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.image_repository }}:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha,scope=web-ui
+          cache-to: type=gha,scope=web-ui,mode=max
+
+  bump:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check config repository token
+        env:
+          CONFIG_REPO_PAT: ${{ secrets.CONFIG_REPO_PAT }}
+        run: |
+          if [[ -z "$CONFIG_REPO_PAT" ]]; then
+            echo "::error::Set CONFIG_REPO_PAT with contents and pull-request write access to the Helm repository."
+            exit 1
+          fi
+      - name: Checkout config repository
+        uses: actions/checkout@v4
+        with:
+          repository: CSU-2026-2/resume-generator-helm
+          ref: main
+          path: helm-config
+          token: ${{ secrets.CONFIG_REPO_PAT }}
+      - name: Update image in values-web-ui.yaml
+        id: update
+        env:
+          NEW_IMAGE_REPOSITORY: ${{ needs.build.outputs.image_repository }}
+          NEW_IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+        run: |
+          if [[ ! -f helm-config/values-web-ui.yaml ]]; then
+            echo "::notice::values-web-ui.yaml not found in resume-generator-helm yet; skipping Helm bump."
+            echo "files_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/yq" https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
+          chmod +x "$RUNNER_TEMP/yq"
+          "$RUNNER_TEMP/yq" eval -i '.image.repository = strenv(NEW_IMAGE_REPOSITORY) | .image.tag = strenv(NEW_IMAGE_TAG)' helm-config/values-web-ui.yaml
+          if [[ -n "$(git -C helm-config status --porcelain)" ]]; then
+            echo "files_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "files_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create Helm pull request
+        if: steps.update.outputs.files_changed == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.CONFIG_REPO_PAT }}
+          path: helm-config
+          add-paths: values-web-ui.yaml
+          commit-message: "chore(ci): bump web-ui image tag to ${{ needs.build.outputs.image_tag }}"
+          title: "Bump web-ui image tag to ${{ needs.build.outputs.image_tag }}"
+          body: |
+            Automated image update from `${{ github.repository }}` (`services/web-ui`).
+
+            Image: `${{ needs.build.outputs.image_repository }}:${{ needs.build.outputs.image_tag }}`
+
+            Merge this PR to trigger Argo CD synchronization.
+          branch: ci/bump-web-ui-${{ needs.build.outputs.image_tag }}
+          base: main
