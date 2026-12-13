@@ -116,9 +116,69 @@ kubectl port-forward svc/team1-web-ui 18081:80 -n team1-ns
 
 ---
 
-## 3. Profile + Kafka + Canary
+## 3. Profile + Kafka + Canary (Михаил Егоров)
 
-> *Раздел участника №3 — заполняется автором модуля.*
+### Что сделано
+
+1. **Сервис профиля (`services/profile-service`)**
+   - Написан на Python (FastAPI). Хранит анкету и заявки на резюме в PostgreSQL в отдельной схеме `profile` и работает строго по [contracts/api.md](contracts/api.md): анкета (`GET|PUT /api/v1/profile`), заявка на генерацию (`POST /api/v1/resumes/generate`), список и статус резюме (`GET /api/v1/resumes`, `GET /api/v1/resumes/{resume_id}`), скачивание в HTML или Markdown (`GET /api/v1/resumes/{resume_id}/download`).
+   - Есть обязательные пробы `/health` и `/ready` и метрики Prometheus `/metrics`.
+
+2. **Retry и Circuit Breaker для вызова `auth-service`**
+   - Токен каждого запроса проверяется через сеть: `POST /api/v1/auth/verify`. На один вызов даётся 1 секунда и до 2 попыток; повтор только если `auth-service` не ответил, соединение не установилось или вернул 5xx.
+   - Circuit Breaker: после 5 неудач подряд на 15 секунд все запросы сразу получают `503`, не ожидая `auth-service`; затем проходит один пробный запрос и при успехе сервис снова работает как обычно. Состояние видно в метриках `profile_circuit_breaker_state` и `profile_circuit_breaker_opens_total`.
+
+3. **Продюсер Kafka через transactional outbox**
+   - Заявка на резюме и событие `resume.generate` записываются в базу одной транзакцией. Если Kafka недоступна, заявка всё равно принимается, а событие ждёт в таблице `outbox`.
+
+4. **Воркер (`python -m app.worker`, тот же образ, что у API)**
+   - Пересылает события из `outbox` в Kafka с `acks=all` и помечает событие отправленным только после подтверждения брокера.
+   - Читает `resume.generated` и доводит резюме до `processing`, `ready` или `failed`. Offset-ы коммитятся после обработки, поэтому доставка at-least-once, а повторное событие ничего не ломает.
+
+5. **Тесты и CI**
+   - Написано 158 автотестов на `pytest` (`services/profile-service/tests`): схема данных, хранилище (в памяти и на настоящем PostgreSQL), Circuit Breaker, клиент `auth-service`, API, воркер. 18 из них — интеграционные с PostgreSQL и Kafka.
+   - Добавлен отдельный пайплайн [.github/workflows/profile-service.yml](.github/workflows/profile-service.yml): тесты → сборка → GHCR → PR с тегом в `resume-generator-helm`. В тестах поднимаются `postgres:16` и `apache/kafka:4.3.2`.
+
+### Почему сделали именно так
+
+- **Outbox вместо отправки в Kafka прямо из запроса.** Запись в PostgreSQL и отправка в Kafka — две разные системы, общей транзакции у них нет. Без outbox сервис, упавший между записью и отправкой, теряет событие. С outbox событие появляется только вместе с заявкой и отправляется снова, пока брокер не подтвердит доставку.
+- **Идемпотентный консьюмер вместо inbox-таблицы.** Для результата достаточно правила «готовое резюме не меняется»: статус хранится в строке резюме (`queued → processing → ready | failed`), и повторное или позднее событие отбрасывается. Отдельная таблица принятых событий не нужна.
+- **Retry только на временные сбои.** Повтор помогает, когда `auth-service` ответил медленно, соединение оборвалось или вернулся 5xx. Запрос с неверным токеном (401) останется неверным, поэтому не повторяется и не влияет на Circuit Breaker. Лимит 1 секунда и 2 попытки сглаживают единичный сбой, но не дают запросу зависнуть.
+- **Открытый Circuit Breaker отвечает `503`.** Это fallback из контракта (деградация `503`): пока `auth-service` недоступен, `profile-service` не проверяет токен сам и не пускает запрос без проверки. Через 15 секунд пробный запрос показывает, восстановился ли `auth-service`.
+- **Отдельный воркер.** Отправка в Kafka и чтение результатов не связаны с запросами пользователя: API не ждёт брокер, а воркер перезапускается и масштабируется отдельно. Образ тот же, отличается только команда запуска.
+- **Отдельная схема `profile`:** по той же причине, что `auth`: база `team1` общая на команду, и таблицы анкет не пересекаются с таблицами пользователей.
+
+### Как запустить и проверить
+
+#### 1. Запустить автотесты локально
+
+```bash
+# Тесты profile-service (без внешней БД и Kafka; интеграционные тесты пропускаются)
+cd services/profile-service
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest -v
+```
+
+Полный прогон — против настоящих PostgreSQL и Kafka в Docker (параметры обоих контейнеров — в job `test` файла `profile-service.yml`):
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/team1 \
+TEST_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 pytest -v
+```
+
+#### 2. Быстро поднять локально в Docker (режим памяти, read-only ФС)
+
+```bash
+docker build -t resume-generator-profile:local services/profile-service
+
+# API (http://127.0.0.1:18082)
+docker run --rm --read-only -p 18082:8080 -e STORAGE_BACKEND=memory resume-generator-profile:local
+
+# Воркер в соседнем терминале: /ready отвечает 503, пока Kafka недоступна
+docker run --rm --read-only -p 18083:8080 -e STORAGE_BACKEND=memory resume-generator-profile:local python -m app.worker
+```
 
 ---
 
