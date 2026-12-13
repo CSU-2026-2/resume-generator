@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Генератор резюме · team1</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">RG</span>
+        <div>
+          <div class="brand-title">Генератор резюме</div>
+          <div class="brand-sub">team1 · web-ui → auth → profile → Kafka → generator</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="toggleSettingsBtn" type="button" class="btn btn-ghost btn-sm">
+          Настройки API / Мок
+        </button>
+        <div id="userControls" class="user-controls hidden">
+          <span id="userBadge" class="user-badge"></span>
+          <button id="verifyJwtBtn" type="button" class="btn btn-secondary btn-sm">
+            Проверить JWT
+          </button>
+          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm">
+            Выйти
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div id="settingsPanel" class="settings-panel hidden">
+      <div class="container settings-grid">
+        <label class="field">
+          <span>Auth API URL (пусто = текущий домен)</span>
+          <input id="authBaseInput" type="text" placeholder="например http://localhost:18080">
+        </label>
+        <label class="field">
+          <span>Profile API URL (пусто = текущий домен)</span>
+          <input id="profileBaseInput" type="text" placeholder="например http://localhost:8081">
+        </label>
+        <label class="checkbox-field">
+          <input id="mockModeCheckbox" type="checkbox">
+          <span>Мок profile/generator (демо-режим без соседей)</span>
+        </label>
+        <div class="settings-save-wrap">
+          <button id="saveSettingsBtn" type="button" class="btn btn-primary btn-sm">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <nav class="stepper" aria-label="Этапы работы">
+      <div class="step" data-step="auth"><span>1</span> Вход</div>
+      <div class="step" data-step="profile"><span>2</span> Анкета</div>
+      <div class="step" data-step="generate"><span>3</span> Генерация и скачивание</div>
+    </nav>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <section id="authSection" class="card auth-card">
+      <div class="tabs">
+        <button id="tabLogin" type="button" class="tab active">Вход</button>
+        <button id="tabRegister" type="button" class="tab">Регистрация</button>
+      </div>
+
+      <form id="loginForm" class="stack">
+        <label class="field">
+          <span>Email</span>
+          <input id="loginEmail" type="email" required autocomplete="email" placeholder="ivan@example.com">
+        </label>
+        <label class="field">
+          <span>Пароль</span>
+          <input id="loginPassword" type="password" required autocomplete="current-password" placeholder="••••••••">
+        </label>
+        <button type="submit" class="btn btn-primary">Войти</button>
+      </form>
+
+      <form id="registerForm" class="stack hidden">
+        <label class="field">
+          <span>Имя и фамилия</span>
+          <input id="regName" type="text" required minlength="1" maxlength="120" placeholder="Иван Петров">
+        </label>
+        <label class="field">
+          <span>Email</span>
+          <input id="regEmail" type="email" required autocomplete="email" placeholder="ivan@example.com">
+        </label>
+        <label class="field">
+          <span>Пароль (минимум 8 символов)</span>
+          <input id="regPassword" type="password" required minlength="8" maxlength="72" autocomplete="new-password" placeholder="Минимум 8 символов">
+        </label>
+        <button type="submit" class="btn btn-primary">Создать аккаунт</button>
+      </form>
+    </section>
+
+    <section id="workspaceSection" class="workspace hidden">
+      <div class="workspace-tabs">
+        <button id="navProfileBtn" type="button" class="btn btn-primary btn-sm">2. Анкета</button>
+        <button id="navGenerateBtn" type="button" class="btn btn-secondary btn-sm">3. Генерация и резюме</button>
+        <span id="modeIndicator" class="mode-pill"></span>
+      </div>
+
+      <section id="profilePane" class="card">
+        <div class="card-header">
+          <div>
+            <h2>Анкета для резюме</h2>
+            <p class="muted">Данные сохраняются в <code>profile-service</code> (или в локальный мок при включённом демо-режиме).</p>
+          </div>
+          <div class="btn-row">
+            <button id="fillSampleBtn" type="button" class="btn btn-ghost btn-sm">Заполнить примером</button>
+          </div>
+        </div>
+
+        <form id="profileForm" class="stack">
+          <div class="grid-2">
+            <label class="field">
+              <span>ФИО *</span>
+              <input id="pFullName" type="text" required placeholder="Иван Петров">
+            </label>
+            <label class="field">
+              <span>Желаемая должность *</span>
+              <input id="pTitle" type="text" required placeholder="Backend Engineer (Python / Kubernetes)">
+            </label>
+            <label class="field">
+              <span>Email для резюме *</span>
+              <input id="pEmail" type="email" required placeholder="ivan@example.com">
+            </label>
+            <label class="field">
+              <span>Телефон</span>
+              <input id="pPhone" type="text" placeholder="+7 900 123-45-67">
+            </label>
+            <label class="field">
+              <span>Город / Локация</span>
+              <input id="pLocation" type="text" placeholder="Челябинск">
+            </label>
+            <label class="field">
+              <span>Навыки (через запятую)</span>
+              <input id="pSkills" type="text" placeholder="Python, FastAPI, PostgreSQL, Kafka, Kubernetes, Helm">
+            </label>
+          </div>
+
+          <label class="field">
+            <span>О себе</span>
+            <textarea id="pSummary" rows="3" placeholder="Кратко о ключевом опыте, стеке и достижениях..."></textarea>
+          </label>
+
+          <div class="subblock">
+            <div class="subblock-head">
+              <h3>Опыт работы</h3>
+              <button id="addExpBtn" type="button" class="btn btn-ghost btn-sm">+ Добавить место работы</button>
+            </div>
+            <div id="experienceList" class="stack-sm"></div>
+          </div>
+
+          <div class="subblock">
+            <div class="subblock-head">
+              <h3>Образование</h3>
+              <button id="addEduBtn" type="button" class="btn btn-ghost btn-sm">+ Добавить образование</button>
+            </div>
+            <div id="educationList" class="stack-sm"></div>
+          </div>
+
+          <div class="subblock">
+            <div class="subblock-head">
+              <h3>Ссылки (GitHub, портфолио, Telegram)</h3>
+              <button id="addLinkBtn" type="button" class="btn btn-ghost btn-sm">+ Добавить ссылку</button>
+            </div>
+            <div id="linksList" class="stack-sm"></div>
+          </div>
+
+          <div class="btn-row end">
+            <button type="submit" class="btn btn-primary">Сохранить анкету</button>
+            <button id="saveAndNextBtn" type="button" class="btn btn-secondary">Сохранить и перейти к генерации →</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="generatePane" class="stack hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Генерация резюме</h2>
+              <p class="muted">Задача отправляется в <code>profile-service</code> → Kafka → <code>generator-service</code>.</p>
+            </div>
+          </div>
+
+          <form id="generateForm" class="gen-controls">
+            <label class="field">
+              <span>Шаблон</span>
+              <select id="genTemplate">
+                <option value="modern">Modern (современный)</option>
+                <option value="classic">Classic (строгий)</option>
+                <option value="minimal">Minimal (компактный)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Формат файла</span>
+              <select id="genFormat">
+                <option value="html">HTML (.html)</option>
+                <option value="markdown">Markdown (.md)</option>
+              </select>
+            </label>
+            <div class="gen-btn-wrap">
+              <button type="submit" class="btn btn-primary">Сгенерировать резюме</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Мои резюме</h3>
+            <button id="refreshResumesBtn" type="button" class="btn btn-ghost btn-sm">Обновить список</button>
+          </div>
+          <div id="resumesList" class="stack-sm"></div>
+        </div>
+
+        <div id="previewCard" class="card hidden">
+          <div class="card-header">
+            <h3 id="previewTitle">Предпросмотр резюме</h3>
+            <div class="btn-row">
+              <button id="downloadPreviewBtn" type="button" class="btn btn-primary btn-sm">Скачать файл</button>
+              <button id="printPreviewBtn" type="button" class="btn btn-secondary btn-sm">Печать / PDF</button>
+              <button id="closePreviewBtn" type="button" class="btn btn-ghost btn-sm">Закрыть</button>
+            </div>
+          </div>
+          <iframe id="previewIframe" class="preview-frame hidden" sandbox="" title="Предпросмотр резюме"></iframe>
+          <pre id="previewMarkdown" class="preview-markdown hidden"></pre>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
