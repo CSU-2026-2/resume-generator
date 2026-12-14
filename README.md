@@ -246,4 +246,91 @@ Canary запускает новый тег образа из CI или поле
 
 ## 4. Generator + масштабирование + Chaos
 
-> *Раздел участника №4 — заполняется автором модуля.*
+### Что сделано
+
+1. **Сервис генерации (`services/generator-service`)**
+   - Python (FastAPI). Читает `resume.generate`, рендерит резюме и публикует `resume.generated` с готовым `content` — по [contracts/api.md](contracts/api.md). Базы данных нет: результат целиком лежит в событии.
+   - Шаблоны `modern`, `classic`, `minimal`; форматы `html` (самодостаточный документ со встроенным CSS) и `markdown`. Текст анкеты экранируется, ссылки пропускаются только `http(s)`.
+   - В резюме встраивается аватар с инициалами (Pillow). Это основная CPU-работа сообщения: около 20 мс при размере 512 px.
+   - Пробы `/health`, `/ready` и метрики Prometheus `/metrics` (`generator_events_total`, `generator_render_seconds_*`).
+
+2. **Доставка at-least-once**
+   - Результат публикуется с `acks=all`, offset коммитится только после подтверждения брокера. Повторная обработка безопасна: `profile-service` игнорирует результат для резюме, которое уже `ready` или `failed`.
+   - Неизвестный шаблон, формат или ошибка рендера дают событие `failed` с причиной; нечитаемое событие пропускается.
+
+3. **Graceful shutdown**
+   - По SIGTERM консьюмер дообрабатывает текущее сообщение, коммитит offset и выходит из группы, не дожидаясь таймаута сессии. `terminationGracePeriodSeconds: 30` больше срока публикации (10 с) и ожидания консьюмера (20 с).
+
+4. **Автомасштабирование по CPU** (в `resume-generator-helm`)
+   - HPA `autoscaling/v2`: от 1 до 3 реплик, цель 60 % от request 100 mCPU. Requests `100m / 128Mi`, limits `150m / 256Mi`; 3 пода вмещаются в квоту (limits команды `1300m + 450m` из `2000m`).
+
+5. **Симуляция нагрузки (`loadtest/load.py`)**
+   - Скрипт на `asyncio` + `httpx`: регистрирует временного пользователя, заполняет анкету и шлёт `POST /api/v1/resumes/generate` с заданной скоростью. Печатает rps, p50/p95/p99, ошибки и сколько резюме стало `ready`.
+
+6. **Тесты и CI**
+   - 52 автотеста на `pytest` (`services/generator-service/tests`): рендер, аватар, события, генератор, цикл консьюмера, пробы; 3 интеграционных с настоящей Kafka — результат `ready` и остановка без потери заявок.
+   - Пайплайн [.github/workflows/generator-service.yml](.github/workflows/generator-service.yml): тесты с `apache/kafka:4.3.2` → сборка → GHCR → PR с тегом в `resume-generator-helm`.
+
+7. **Деплой** (в `resume-generator-helm`)
+   - `values-generator.yaml` и приложение Argo CD `team1-generator`; Deployment и Service `team1-generator-service`, HPA — в том же чарте.
+
+### Почему сделали именно так
+
+- **HPA по CPU и аватар.** KEDA команде недоступен, поэтому масштабировать по лагу Kafka нельзя, остаются CPU и память. Рендер текста стоит микросекунды и CPU не нагружает; растровый аватар — настоящая работа на каждое резюме, её стоимость задаётся `AVATAR_SIZE`. Нагрузка на сервис растёт с числом заявок, и HPA её видит.
+- **Сервис без состояния.** Контракт передаёт результат в событии, а `profile-service` применяет его идемпотентно. Генератору нечего хранить, поэтому под можно убить и пересоздать в любой момент между сообщениями.
+- **Offset после публикации, а не после рендера.** Иначе под, упавший между рендером и отправкой, терял бы результат: offset закоммичен, события `resume.generated` нет.
+- **Не больше 3 реплик.** В `resume.generate` 3 партиции, четвёртый консьюмер группы простаивает.
+- **Нагрузка скриптом на Python.** Отдельный инструмент не нужен: хватает `asyncio` и `httpx`, запуск одной командой с ноутбука.
+
+### Как запустить и проверить
+
+#### 1. Запустить автотесты локально
+
+```bash
+cd services/generator-service
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest -v
+```
+
+Полный прогон — против Kafka в Docker (параметры контейнера — в job `test` файла `generator-service.yml`):
+
+```bash
+TEST_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 pytest -v
+```
+
+#### 2. Посмотреть масштабирование в кластере (`team1-ns`)
+
+Три терминала:
+
+```bash
+export KUBECONFIG="/путь/к/team1.kubeconfig"
+
+# 1. Нагрузка: 5 заявок в секунду в течение двух минут
+pip install -r loadtest/requirements.txt
+python loadtest/load.py --rate 5 --duration 120
+
+# 2. Реплики генератора растут с загрузкой CPU и возвращаются к 1
+kubectl get hpa -n team1-ns -w
+
+# 3. CPU подов
+watch kubectl top pods -n team1-ns
+```
+
+В конце скрипт печатает `resumes: ready N`; пока идёт нагрузка, на сайте в списке резюме видно `queued → ready`.
+
+#### 3. Проверить graceful shutdown
+
+Во время нагрузки удалить под генератора — текущая заявка дообрабатывается, остальные уходят другим подам:
+
+```bash
+kubectl delete pod -n team1-ns -l app.kubernetes.io/name=team1-generator-service
+```
+
+Все резюме становятся `ready`, ни одно не остаётся в `queued`. Метрики генератора:
+
+```bash
+kubectl port-forward svc/team1-generator-service 18084:8080 -n team1-ns
+curl -s localhost:18084/metrics | grep -E '^generator_'
+```
