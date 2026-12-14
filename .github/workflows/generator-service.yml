@@ -1,0 +1,150 @@
+name: generator-service-ci
+
+on:
+  pull_request:
+    paths:
+      - "services/generator-service/**"
+      - ".github/workflows/generator-service.yml"
+  push:
+    branches: [main]
+    paths:
+      - "services/generator-service/**"
+      - ".github/workflows/generator-service.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      kafka:
+        image: apache/kafka:4.3.2
+        env:
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "nc -z 127.0.0.1 9092"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/generator-service/requirements-dev.txt
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r services/generator-service/requirements-dev.txt
+      - name: Run generator-service tests
+        working-directory: services/generator-service
+        run: pytest -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_repository: ${{ steps.meta.outputs.image_repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Derive image metadata
+        id: meta
+        shell: bash
+        run: |
+          echo "image_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_repository=ghcr.io/${GITHUB_REPOSITORY,,}-generator" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and optionally publish
+        uses: docker/build-push-action@v6
+        with:
+          context: services/generator-service
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.image_repository }}:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha,scope=generator-service
+          cache-to: type=gha,scope=generator-service,mode=max
+
+  bump:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check config repository token
+        env:
+          CONFIG_REPO_PAT: ${{ secrets.CONFIG_REPO_PAT }}
+        run: |
+          if [[ -z "$CONFIG_REPO_PAT" ]]; then
+            echo "::error::Set CONFIG_REPO_PAT with contents and pull-request write access to the Helm repository."
+            exit 1
+          fi
+      - name: Checkout config repository
+        uses: actions/checkout@v4
+        with:
+          repository: CSU-2026-2/resume-generator-helm
+          ref: main
+          path: helm-config
+          token: ${{ secrets.CONFIG_REPO_PAT }}
+      - name: Update image in values-generator.yaml
+        id: update
+        env:
+          NEW_IMAGE_REPOSITORY: ${{ needs.build.outputs.image_repository }}
+          NEW_IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+        run: |
+          if [[ ! -f helm-config/values-generator.yaml ]]; then
+            echo "::notice::values-generator.yaml not found in resume-generator-helm yet; skipping Helm bump."
+            echo "files_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/yq" https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
+          chmod +x "$RUNNER_TEMP/yq"
+          "$RUNNER_TEMP/yq" eval -i '.image.repository = strenv(NEW_IMAGE_REPOSITORY) | .image.tag = strenv(NEW_IMAGE_TAG)' helm-config/values-generator.yaml
+          if [[ -n "$(git -C helm-config status --porcelain)" ]]; then
+            echo "files_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "files_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create Helm pull request
+        if: steps.update.outputs.files_changed == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.CONFIG_REPO_PAT }}
+          path: helm-config
+          add-paths: values-generator.yaml
+          commit-message: "chore(ci): bump generator-service image tag to ${{ needs.build.outputs.image_tag }}"
+          title: "Bump generator-service image tag to ${{ needs.build.outputs.image_tag }}"
+          body: |
+            Automated image update from `${{ github.repository }}` (`services/generator-service`).
+
+            Image: `${{ needs.build.outputs.image_repository }}:${{ needs.build.outputs.image_tag }}`
+
+            Merge this PR to trigger Argo CD synchronization.
+          branch: ci/bump-generator-${{ needs.build.outputs.image_tag }}
+          base: main
